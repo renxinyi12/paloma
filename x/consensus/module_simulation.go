@@ -24,7 +24,7 @@ var (
 )
 
 const (
-opWeightMsgAddMessagesSignatures = "op_weight_msg_create_chain"
+	opWeightMsgAddMessagesSignatures = "op_weight_msg_create_chain"
 	// TODO: Determine the simulation weight value
 	defaultWeightMsgAddMessagesSignatures int = 100
 
