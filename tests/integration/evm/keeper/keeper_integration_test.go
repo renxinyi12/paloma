@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"cosmossdk.io/core/header"
 	"github.com/VolumeFi/whoops"
-	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -17,10 +17,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/palomachain/paloma/app"
 	"github.com/palomachain/paloma/testutil"
 	"github.com/palomachain/paloma/testutil/rand"
 	"github.com/palomachain/paloma/testutil/sample"
+	utilkeeper "github.com/palomachain/paloma/util/keeper"
 	consensustypes "github.com/palomachain/paloma/x/consensus/types"
 	"github.com/palomachain/paloma/x/evm/keeper"
 	"github.com/palomachain/paloma/x/evm/types"
@@ -40,10 +40,9 @@ func genValidators(numValidators, totalConsPower int) []stakingtypes.Validator {
 
 func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 	chainType, chainReferenceID := consensustypes.ChainTypeEVM, "eth-main"
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
-		Height: 5,
-	})
+	t1 := GinkgoT()
+	f := initFixture(t1)
+	ctx := f.ctx.WithBlockHeight(5)
 
 	newChain := &types.AddChainProposal{
 		ChainReferenceID:  "eth-main",
@@ -53,7 +52,7 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 		BlockHashAtHeight: "0x1234",
 	}
 
-	err := a.EvmKeeper.AddSupportForNewChain(
+	err := f.evmKeeper.AddSupportForNewChain(
 		ctx,
 		newChain.GetChainReferenceID(),
 		newChain.GetChainID(),
@@ -63,12 +62,12 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	err = a.EvmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, "addr", []byte("abc"))
+	err = f.evmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, "addr", []byte("abc"))
 	require.NoError(t, err)
 
 	validators := genValidators(25, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
+		f.stakingKeeper.SetValidator(ctx, val)
 	}
 
 	for _, validator := range validators {
@@ -76,22 +75,26 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 		require.NoError(t, err)
 		pubKey, err := validator.ConsPubKey()
 		require.NoError(t, err)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, validator.GetOperator(), []*valsettypes.ExternalChainInfo{
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, validator.GetOperator())
+		require.NoError(t, err)
+		valAddress, err := f.evmKeeper.AddressCodec.BytesToString(valAddr)
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: newChain.GetChainReferenceID(),
-				Address:          valAddr.String(),
+				Address:          valAddress,
 				Pubkey:           pubKey.Bytes(),
 			},
 		})
 		require.NoError(t, err)
 	}
 
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
 	smartContractAddr := common.BytesToAddress(rand.Bytes(5))
-	_, err = a.EvmKeeper.AddSmartContractExecutionToConsensus(
+	_, err = f.evmKeeper.AddSmartContractExecutionToConsensus(
 		ctx,
 		chainReferenceID,
 		"",
@@ -112,7 +115,9 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 	require.NoError(t, err)
 
 	accAddr := crypto.PubkeyToAddress(private.PublicKey)
-	err = a.ValsetKeeper.AddExternalChainInfo(ctx, validators[0].GetOperator(), []*valsettypes.ExternalChainInfo{
+	operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, validators[0].GetOperator())
+	require.NoError(t, err)
+	err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 		{
 			ChainType:        chainType,
 			ChainReferenceID: chainReferenceID,
@@ -123,7 +128,8 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 
 	require.NoError(t, err)
 	queue := consensustypes.Queue(keeper.ConsensusTurnstoneMessage, chainType, chainReferenceID)
-	msgs, err := a.ConsensusKeeper.GetMessagesForSigning(ctx, queue, validators[0].GetOperator())
+	msgs, err := f.consensusKeeper.GetMessagesForSigning(ctx, queue, operator)
+	require.NoError(t, err)
 
 	for _, msg := range msgs {
 		sigbz, err := crypto.Sign(
@@ -134,9 +140,9 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 			private,
 		)
 		require.NoError(t, err)
-		err = a.ConsensusKeeper.AddMessageSignature(
+		err = f.consensusKeeper.AddMessageSignature(
 			ctx,
-			validators[0].GetOperator(),
+			operator,
 			[]*consensustypes.ConsensusMessageSignature{
 				{
 					Id:              msg.GetId(),
@@ -151,8 +157,9 @@ func TestEndToEndForEvmArbitraryCall(t *testing.T) {
 }
 
 func TestFirstSnapshot_OnSnapshotBuilt(t *testing.T) {
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
+	t1 := GinkgoT()
+	f := initFixture(t1)
+	ctx := f.ctx.WithHeaderInfo(header.Info{
 		Height: 5,
 		Time:   time.Now(),
 	})
@@ -164,7 +171,7 @@ func TestFirstSnapshot_OnSnapshotBuilt(t *testing.T) {
 		BlockHeight:       uint64(123),
 		BlockHashAtHeight: "0x1234",
 	}
-	err := a.EvmKeeper.AddSupportForNewChain(
+	err := f.evmKeeper.AddSupportForNewChain(
 		ctx,
 		newChain.GetChainReferenceID(),
 		newChain.GetChainID(),
@@ -173,7 +180,7 @@ func TestFirstSnapshot_OnSnapshotBuilt(t *testing.T) {
 		big.NewInt(55),
 	)
 	require.NoError(t, err)
-	err = a.EvmKeeper.ActivateChainReferenceID(
+	err = f.evmKeeper.ActivateChainReferenceID(
 		ctx,
 		newChain.ChainReferenceID,
 		&types.SmartContract{
@@ -186,8 +193,11 @@ func TestFirstSnapshot_OnSnapshotBuilt(t *testing.T) {
 
 	validators := genValidators(25, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+		err := f.stakingKeeper.SetValidator(ctx, val)
+		require.NoError(t, err)
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, val.GetOperator())
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: "bob",
@@ -199,26 +209,33 @@ func TestFirstSnapshot_OnSnapshotBuilt(t *testing.T) {
 	}
 
 	queue := fmt.Sprintf("evm/%s/%s", newChain.GetChainReferenceID(), keeper.ConsensusTurnstoneMessage)
-
-	msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err := f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
-
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err = f.consensusKeeper.PutMessageInQueue(ctx, queue, &types.Message{
+		TurnstoneID:      "abc",
+		ChainReferenceID: "new-chain",
+		Action: &types.Message_UpdateValset{
+			UpdateValset: &types.UpdateValset{
+				Valset: &types.Valset{
+					ValsetID: 777,
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	msgs, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 }
 
 func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
-		Height: 5,
-		Time:   time.Now(),
-	})
-
+	t1 := GinkgoT()
+	f := initFixture(t1)
+	ctx := f.ctx
 	newChain := &types.AddChainProposal{
 		ChainReferenceID:  "bob",
 		Title:             "bla",
@@ -226,7 +243,7 @@ func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 		BlockHeight:       uint64(123),
 		BlockHashAtHeight: "0x1234",
 	}
-	err := a.EvmKeeper.AddSupportForNewChain(
+	err := f.evmKeeper.AddSupportForNewChain(
 		ctx,
 		newChain.GetChainReferenceID(),
 		newChain.GetChainID(),
@@ -235,7 +252,7 @@ func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 		big.NewInt(55),
 	)
 	require.NoError(t, err)
-	err = a.EvmKeeper.ActivateChainReferenceID(
+	err = f.evmKeeper.ActivateChainReferenceID(
 		ctx,
 		newChain.ChainReferenceID,
 		&types.SmartContract{
@@ -248,8 +265,10 @@ func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 
 	validators := genValidators(25, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+		f.stakingKeeper.SetValidator(ctx, val)
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, val.GetOperator())
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: "bob",
@@ -262,33 +281,36 @@ func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 
 	queue := fmt.Sprintf("evm/%s/%s", newChain.GetChainReferenceID(), keeper.ConsensusTurnstoneMessage)
 
-	msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 1)
+	msgs, err := f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 1)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 
 	// Remove the listeners to set current state
-	snapshotListeners := a.ValsetKeeper.SnapshotListeners
-	a.ValsetKeeper.SnapshotListeners = []valsettypes.OnSnapshotBuiltListener{}
+	snapshotListeners := f.valsetKeeper.SnapshotListeners
+	f.valsetKeeper.SnapshotListeners = []valsettypes.OnSnapshotBuiltListener{}
 
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	msgs, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Len(t, msgs, 0)
 
-	latestSnapshot, err := a.ValsetKeeper.GetCurrentSnapshot(ctx)
+	latestSnapshot, err := f.valsetKeeper.GetCurrentSnapshot(ctx)
 	require.NoError(t, err)
 
 	latestSnapshot.Chains = []string{"bob"}
-	err = a.ValsetKeeper.SaveModifiedSnapshot(ctx, latestSnapshot)
+	err = f.valsetKeeper.SaveModifiedSnapshot(ctx, latestSnapshot)
 	require.NoError(t, err)
 
 	// Add two validators to make this new snapshot worthy
 	validators = genValidators(2, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+		err := f.stakingKeeper.SetValidator(ctx, val)
+		require.NoError(t, err)
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, val.GetOperator())
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: "bob",
@@ -300,23 +322,25 @@ func TestRecentPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 	}
 
 	// Add the listeners back on for the test
-	a.ValsetKeeper.SnapshotListeners = snapshotListeners
+	f.valsetKeeper.SnapshotListeners = snapshotListeners
 
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	msgs, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Len(t, msgs, 0) // We don't expect a message because there is already a recent snapshot for the chain
 }
 
 func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
+	var f *fixture
+	var ctx sdk.Context
+	t1 := GinkgoT()
+	f = initFixture(t1)
+	ctx = f.ctx.WithHeaderInfo(header.Info{
 		Height: 5,
 		Time:   time.Now(),
 	})
-
 	newChain := &types.AddChainProposal{
 		ChainReferenceID:  "bob",
 		Title:             "bla",
@@ -324,7 +348,8 @@ func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 		BlockHeight:       uint64(123),
 		BlockHashAtHeight: "0x1234",
 	}
-	err := a.EvmKeeper.AddSupportForNewChain(
+
+	err := f.evmKeeper.AddSupportForNewChain(
 		ctx,
 		newChain.GetChainReferenceID(),
 		newChain.GetChainID(),
@@ -333,7 +358,7 @@ func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 		big.NewInt(55),
 	)
 	require.NoError(t, err)
-	err = a.EvmKeeper.ActivateChainReferenceID(
+	err = f.evmKeeper.ActivateChainReferenceID(
 		ctx,
 		newChain.ChainReferenceID,
 		&types.SmartContract{
@@ -346,8 +371,11 @@ func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 
 	validators := genValidators(25, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+		err := f.stakingKeeper.SetValidator(ctx, val)
+		require.NoError(t, err)
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, val.GetOperator())
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: "bob",
@@ -360,35 +388,39 @@ func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 
 	queue := fmt.Sprintf("evm/%s/%s", newChain.GetChainReferenceID(), keeper.ConsensusTurnstoneMessage)
 
-	msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 1)
+	msgs, err := f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 1)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 
 	// Remove the listeners to set current state
-	snapshotListeners := a.ValsetKeeper.SnapshotListeners
-	a.ValsetKeeper.SnapshotListeners = []valsettypes.OnSnapshotBuiltListener{}
+	snapshotListeners := f.valsetKeeper.SnapshotListeners
+	f.valsetKeeper.SnapshotListeners = []valsettypes.OnSnapshotBuiltListener{}
 
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	msgs, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Len(t, msgs, 0)
 
-	latestSnapshot, err := a.ValsetKeeper.GetCurrentSnapshot(ctx)
+	latestSnapshot, err := f.valsetKeeper.GetCurrentSnapshot(ctx)
 	require.NoError(t, err)
 
 	// Age the latest snapshot by 30 days, 1 minute, set as active on chain
 	latestSnapshot.Chains = []string{"bob"}
-	latestSnapshot.CreatedAt = ctx.BlockTime().Add(-((30 * 24 * time.Hour) + time.Minute))
-	err = a.ValsetKeeper.SaveModifiedSnapshot(ctx, latestSnapshot)
+
+	latestSnapshot.CreatedAt = ctx.HeaderInfo().Time.Add(-((30 * 24 * time.Hour) + time.Minute))
+	err = f.valsetKeeper.SaveModifiedSnapshot(ctx, latestSnapshot)
 	require.NoError(t, err)
 
 	// Add two validators to make this new snapshot worthy
 	validators = genValidators(2, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
-		err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+		err := f.stakingKeeper.SetValidator(ctx, val)
+		require.NoError(t, err)
+		operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, val.GetOperator())
+		require.NoError(t, err)
+		err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, []*valsettypes.ExternalChainInfo{
 			{
 				ChainType:        "evm",
 				ChainReferenceID: "bob",
@@ -400,41 +432,50 @@ func TestOldPublishedSnapshot_OnSnapshotBuilt(t *testing.T) {
 	}
 
 	// Add the listeners back on for the test
-	a.ValsetKeeper.SnapshotListeners = snapshotListeners
+	f.valsetKeeper.SnapshotListeners = snapshotListeners
 
-	_, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	f.consensusKeeper.PutMessageInQueue(ctx, queue, &types.Message{
+		TurnstoneID:      "abc",
+		ChainReferenceID: "new-chain",
+		Action: &types.Message_UpdateValset{
+			UpdateValset: &types.UpdateValset{
+				Valset: &types.Valset{
+					ValsetID: 777,
+				},
+			},
+		},
+	}, nil)
+	_, err = f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	msgs, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	msgs, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1) // We expect a new message because the previous one is a week old
 }
 
 func TestInactiveChain_OnSnapshotBuilt(t *testing.T) {
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
-		Height: 5,
-	})
+	t1 := GinkgoT()
+	f := initFixture(t1)
+	ctx := f.ctx.WithBlockHeight(5)
 
 	validators := genValidators(25, 25000)
 	for _, val := range validators {
-		a.StakingKeeper.SetValidator(ctx, val)
+		f.stakingKeeper.SetValidator(ctx, val)
 	}
 
 	queue := fmt.Sprintf("evm/%s/%s", "bob", keeper.ConsensusTurnstoneMessage)
 
-	_, err := a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+	_, err := f.valsetKeeper.TriggerSnapshotBuild(ctx)
 	require.NoError(t, err)
 
-	_, err = a.ConsensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
+	_, err = f.consensusKeeper.GetMessagesFromQueue(ctx, queue, 100)
 	require.Error(t, err) // We expect an error from this
 }
 
 func TestAddingSupportForNewChain(t *testing.T) {
-	a := app.NewTestApp(t, false)
-	ctx := a.NewContext(false, tmproto.Header{
-		Height: 5,
-	})
+	t1 := GinkgoT()
+	f := initFixture(t1)
+	ctx := f.ctx.WithBlockHeight(5)
 
 	t.Run("with happy path there are no errors", func(t *testing.T) {
 		newChain := &types.AddChainProposal{
@@ -444,7 +485,7 @@ func TestAddingSupportForNewChain(t *testing.T) {
 			BlockHeight:       uint64(123),
 			BlockHashAtHeight: "0x1234",
 		}
-		err := a.EvmKeeper.AddSupportForNewChain(
+		err := f.evmKeeper.AddSupportForNewChain(
 			ctx,
 			newChain.GetChainReferenceID(),
 			newChain.GetChainID(),
@@ -454,7 +495,7 @@ func TestAddingSupportForNewChain(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		gotChainInfo, err := a.EvmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
+		gotChainInfo, err := f.evmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
 		require.NoError(t, err)
 
 		require.Equal(t, newChain.GetChainReferenceID(), gotChainInfo.GetChainReferenceID())
@@ -462,7 +503,7 @@ func TestAddingSupportForNewChain(t *testing.T) {
 		require.Equal(t, newChain.GetBlockHeight(), gotChainInfo.GetReferenceBlockHeight())
 		t.Run("it returns an error if we try to add a chian whose chainID already exists", func(t *testing.T) {
 			newChain.ChainReferenceID = "something_new"
-			err := a.EvmKeeper.AddSupportForNewChain(
+			err := f.evmKeeper.AddSupportForNewChain(
 				ctx,
 				newChain.GetChainReferenceID(),
 				newChain.GetChainID(),
@@ -482,7 +523,7 @@ func TestAddingSupportForNewChain(t *testing.T) {
 			BlockHeight:       uint64(123),
 			BlockHashAtHeight: "0x1234",
 		}
-		err := a.EvmKeeper.AddSupportForNewChain(
+		err := f.evmKeeper.AddSupportForNewChain(
 			ctx,
 			newChain.GetChainReferenceID(),
 			newChain.GetChainID(),
@@ -496,13 +537,13 @@ func TestAddingSupportForNewChain(t *testing.T) {
 
 	t.Run("activating chain", func(t *testing.T) {
 		t.Run("if the chain does not exist it returns the error", func(t *testing.T) {
-			err := a.EvmKeeper.ActivateChainReferenceID(ctx, "i don't exist", &types.SmartContract{}, "", []byte{})
+			err := f.evmKeeper.ActivateChainReferenceID(ctx, "i don't exist", &types.SmartContract{}, "", []byte{})
 			require.Error(t, err)
 		})
 		t.Run("works when chain exists", func(t *testing.T) {
-			err := a.EvmKeeper.ActivateChainReferenceID(ctx, "bob", &types.SmartContract{Id: 123}, "addr", []byte("unique id"))
+			err := f.evmKeeper.ActivateChainReferenceID(ctx, "bob", &types.SmartContract{Id: 123}, "addr", []byte("unique id"))
 			require.NoError(t, err)
-			gotChainInfo, err := a.EvmKeeper.GetChainInfo(ctx, "bob")
+			gotChainInfo, err := f.evmKeeper.GetChainInfo(ctx, "bob")
 			require.NoError(t, err)
 
 			require.Equal(t, "addr", gotChainInfo.GetSmartContractAddr())
@@ -512,31 +553,33 @@ func TestAddingSupportForNewChain(t *testing.T) {
 
 	t.Run("removing chain", func(t *testing.T) {
 		t.Run("if the chain does not exist it returns the error", func(t *testing.T) {
-			err := a.EvmKeeper.RemoveSupportForChain(ctx, &types.RemoveChainProposal{
+			err := f.evmKeeper.RemoveSupportForChain(ctx, &types.RemoveChainProposal{
 				ChainReferenceID: "i don't exist",
 			})
 			require.Error(t, err)
 		})
 		t.Run("works when chain exists", func(t *testing.T) {
-			err := a.EvmKeeper.RemoveSupportForChain(ctx, &types.RemoveChainProposal{
+			err := f.evmKeeper.RemoveSupportForChain(ctx, &types.RemoveChainProposal{
 				ChainReferenceID: "bob",
 			})
 			require.NoError(t, err)
-			_, err = a.EvmKeeper.GetChainInfo(ctx, "bob")
+			_, err = f.evmKeeper.GetChainInfo(ctx, "bob")
 			require.Error(t, keeper.ErrChainNotFound)
 		})
 	})
 }
 
 func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
+	var f *fixture
+
 	testcases := []struct {
 		name     string
-		setup    func(sdk.Context, app.TestApp) sdk.ValAddress
+		setup    func(sdk.Context, *fixture) sdk.ValAddress
 		expected bool
 	}{
 		{
 			name: "returns true when all chains supported",
-			setup: func(ctx sdk.Context, a app.TestApp) sdk.ValAddress {
+			setup: func(ctx sdk.Context, a *fixture) sdk.ValAddress {
 				for i, chainId := range []string{"chain-1", "chain-2"} {
 					newChain := &types.AddChainProposal{
 						ChainReferenceID:  chainId,
@@ -547,7 +590,7 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 						BlockHashAtHeight: "0x1234",
 					}
 
-					err := a.EvmKeeper.AddSupportForNewChain(
+					err := a.evmKeeper.AddSupportForNewChain(
 						ctx,
 						newChain.GetChainReferenceID(),
 						newChain.GetChainID(),
@@ -557,13 +600,13 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 					)
 					require.NoError(t, err)
 
-					err = a.EvmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, fmt.Sprintf("addr%d", i), []byte("abc"))
+					err = a.evmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, fmt.Sprintf("addr%d", i), []byte("abc"))
 					require.NoError(t, err)
 				}
 
 				validator := genValidators(1, 1000)[0]
-				a.StakingKeeper.SetValidator(ctx, validator)
-
+				err := a.stakingKeeper.SetValidator(ctx, validator)
+				require.NoError(t, err)
 				private, err := crypto.GenerateKey()
 				require.NoError(t, err)
 
@@ -579,16 +622,18 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 						Pubkey:           accAddr[:],
 					}
 				}
-				err = a.ValsetKeeper.AddExternalChainInfo(ctx, validator.GetOperator(), externalChains)
+				operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, validator.GetOperator())
+				require.NoError(t, err)
+				err = f.valsetKeeper.AddExternalChainInfo(ctx, operator, externalChains)
 				require.NoError(t, err)
 
-				return validator.GetOperator()
+				return operator
 			},
 			expected: true,
 		},
 		{
 			name: "returns false when a chain is not supported",
-			setup: func(ctx sdk.Context, a app.TestApp) sdk.ValAddress {
+			setup: func(ctx sdk.Context, a *fixture) sdk.ValAddress {
 				for i, chainId := range []string{"chain-1", "chain-2"} {
 					newChain := &types.AddChainProposal{
 						ChainReferenceID:  chainId,
@@ -599,7 +644,7 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 						BlockHashAtHeight: "0x1234",
 					}
 
-					err := a.EvmKeeper.AddSupportForNewChain(
+					err := a.evmKeeper.AddSupportForNewChain(
 						ctx,
 						newChain.GetChainReferenceID(),
 						newChain.GetChainID(),
@@ -609,12 +654,12 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 					)
 					require.NoError(t, err)
 
-					err = a.EvmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, fmt.Sprintf("addr%d", i), []byte("abc"))
+					err = a.evmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, &types.SmartContract{Id: 123}, fmt.Sprintf("addr%d", i), []byte("abc"))
 					require.NoError(t, err)
 				}
 
 				validator := genValidators(1, 1000)[0]
-				a.StakingKeeper.SetValidator(ctx, validator)
+				a.stakingKeeper.SetValidator(ctx, validator)
 
 				private, err := crypto.GenerateKey()
 				require.NoError(t, err)
@@ -622,9 +667,11 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 				accAddr := crypto.PubkeyToAddress(private.PublicKey)
 
 				// Only add support for one of two chains created
-				err = a.ValsetKeeper.AddExternalChainInfo(
+				operator, err := utilkeeper.ValAddressFromBech32(f.evmKeeper.AddressCodec, validator.GetOperator())
+				require.NoError(t, err)
+				err = f.valsetKeeper.AddExternalChainInfo(
 					ctx,
-					validator.GetOperator(),
+					operator,
 					[]*valsettypes.ExternalChainInfo{
 						{
 							ChainType:        "evm",
@@ -636,7 +683,7 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 				)
 				require.NoError(t, err)
 
-				return validator.GetOperator()
+				return operator
 			},
 			expected: false,
 		},
@@ -645,14 +692,13 @@ func TestKeeper_ValidatorSupportsAllChains(t *testing.T) {
 	asserter := assert.New(t)
 	for _, tt := range testcases {
 		t.Run(tt.name, func(t *testing.T) {
-			a := app.NewTestApp(t, false)
-			ctx := a.NewContext(false, tmproto.Header{
-				Height: 5,
-			})
+			t1 := GinkgoT()
+			f = initFixture(t1)
+			ctx := f.ctx.WithBlockHeight(5)
 
-			validatorAddress := tt.setup(ctx, a)
+			validatorAddress := tt.setup(ctx, f)
 
-			actual := a.ValsetKeeper.ValidatorSupportsAllChains(ctx, validatorAddress)
+			actual := f.valsetKeeper.ValidatorSupportsAllChains(ctx, validatorAddress)
 			asserter.Equal(tt.expected, actual)
 		})
 	}
@@ -667,7 +713,8 @@ func TestWithGinkgo(t *testing.T) {
 var _ = Describe("evm", func() {
 	// smartContractAddr := common.BytesToAddress(rand.Bytes(5))
 	// chainType, chainReferenceID := consensustypes.ChainTypeEVM, "eth-main"
-	var a app.TestApp
+	t := GinkgoT()
+	var a *fixture
 	var ctx sdk.Context
 	var validators []stakingtypes.Validator
 	newChain := &types.AddChainProposal{
@@ -689,16 +736,14 @@ var _ = Describe("evm", func() {
 	}
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
+		a = initFixture(t) // app.NewTestApp(GinkgoT(), false)
+		ctx = a.ctx.WithHeaderInfo(header.Info{Height: 5})
 	})
 
 	Context("multiple chains and smart contracts", func() {
 		Describe("trying to add support for the same chain twice", func() {
 			It("returns an error", func() {
-				err := a.EvmKeeper.AddSupportForNewChain(
+				err := a.evmKeeper.AddSupportForNewChain(
 					ctx,
 					newChain.GetChainReferenceID(),
 					newChain.GetChainID(),
@@ -708,7 +753,7 @@ var _ = Describe("evm", func() {
 				)
 				Expect(err).To(BeNil())
 
-				err = a.EvmKeeper.AddSupportForNewChain(
+				err = a.evmKeeper.AddSupportForNewChain(
 					ctx,
 					newChain.GetChainReferenceID(),
 					newChain.GetChainID(),
@@ -740,18 +785,21 @@ var _ = Describe("evm", func() {
 			BeforeEach(func() {
 				validators = genValidators(25, 25000)
 				for _, val := range validators {
-					a.StakingKeeper.SetValidator(ctx, val)
+					a.stakingKeeper.SetValidator(ctx, val)
 				}
 			})
 
 			JustBeforeEach(func() {
 				for _, val := range validators {
 					private1, err := crypto.GenerateKey()
+					Expect(err).To(BeNil())
 					private2, err := crypto.GenerateKey()
 					Expect(err).To(BeNil())
 					accAddr1 := crypto.PubkeyToAddress(private1.PublicKey)
 					accAddr2 := crypto.PubkeyToAddress(private2.PublicKey)
-					err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+					valAddr, err := utilkeeper.ValAddressFromBech32(a.valsetKeeper.AddressCodec, val.GetOperator())
+					Expect(err).To(BeNil())
+					err = a.valsetKeeper.AddExternalChainInfo(ctx, valAddr, []*valsettypes.ExternalChainInfo{
 						{
 							ChainType:        "evm",
 							ChainReferenceID: chain1.ChainReferenceID,
@@ -767,13 +815,13 @@ var _ = Describe("evm", func() {
 					})
 					Expect(err).To(BeNil())
 				}
-				_, err := a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+				_, err := a.valsetKeeper.TriggerSnapshotBuild(ctx)
 				Expect(err).To(BeNil())
 			})
 
 			BeforeEach(func() {
 				By("adding chain1 works")
-				err := a.EvmKeeper.AddSupportForNewChain(
+				err := a.evmKeeper.AddSupportForNewChain(
 					ctx,
 					chain1.GetChainReferenceID(),
 					chain1.GetChainID(),
@@ -784,7 +832,7 @@ var _ = Describe("evm", func() {
 				Expect(err).To(BeNil())
 
 				By("adding chain2 works")
-				err = a.EvmKeeper.AddSupportForNewChain(
+				err = a.evmKeeper.AddSupportForNewChain(
 					ctx,
 					chain2.GetChainReferenceID(),
 					chain2.GetChainID(),
@@ -802,71 +850,71 @@ var _ = Describe("evm", func() {
 					})
 					By("saving a new smart contract", func() {
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
 						).To(BeFalse())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
 						).To(BeFalse())
 
-						sc, err := a.EvmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
+						sc, err := a.evmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
 						Expect(err).To(BeNil())
 
-						err = a.EvmKeeper.SetAsCompassContract(ctx, sc)
+						err = a.evmKeeper.SetAsCompassContract(ctx, sc)
 						Expect(err).To(BeNil())
 
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
 						).To(BeTrue())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
 						).To(BeTrue())
 					})
 
 					By("removing a smart deployment for chain1 - it means that it was successfully uploaded", func() {
-						a.EvmKeeper.DeleteSmartContractDeploymentByContractID(ctx, smartContract.GetId(), chain1.GetChainReferenceID())
+						a.evmKeeper.DeleteSmartContractDeploymentByContractID(ctx, smartContract.GetId(), chain1.GetChainReferenceID())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
 						).To(BeFalse())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
 						).To(BeTrue())
 					})
 
 					By("activating a new smart contract it removes a deployment for chain1 but it doesn't for chain2", func() {
-						err := a.EvmKeeper.ActivateChainReferenceID(ctx, chain1.GetChainReferenceID(), smartContract, "addr1", []byte("id1"))
+						err := a.evmKeeper.ActivateChainReferenceID(ctx, chain1.GetChainReferenceID(), smartContract, "addr1", []byte("id1"))
 						Expect(err).To(BeNil())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
 						).To(BeFalse())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
 						).To(BeTrue())
 
 						By("verify that the chain's smart contract id has been deployed", func() {
-							ci, err := a.EvmKeeper.GetChainInfo(ctx, chain1.GetChainReferenceID())
+							ci, err := a.evmKeeper.GetChainInfo(ctx, chain1.GetChainReferenceID())
 							Expect(err).To(BeNil())
 							Expect(ci.GetActiveSmartContractID()).To(Equal(smartContract.GetId()))
 						})
 					})
 
 					By("adding a new smart contract deployment deploys it to chain1 only", func() {
-						sc, err := a.EvmKeeper.SaveNewSmartContract(ctx, smartContract2.GetAbiJSON(), smartContract2.GetBytecode())
+						sc, err := a.evmKeeper.SaveNewSmartContract(ctx, smartContract2.GetAbiJSON(), smartContract2.GetBytecode())
 						Expect(err).To(BeNil())
-						err = a.EvmKeeper.SetAsCompassContract(ctx, sc)
+						err = a.evmKeeper.SetAsCompassContract(ctx, sc)
 						Expect(err).To(BeNil())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain1.GetChainReferenceID()),
 						).To(BeTrue())
 					})
 
 					By("activating a new-new smart contract it deploys it to chain 1", func() {
-						err := a.EvmKeeper.ActivateChainReferenceID(ctx, chain1.GetChainReferenceID(), smartContract2, "addr2", []byte("id2"))
+						err := a.evmKeeper.ActivateChainReferenceID(ctx, chain1.GetChainReferenceID(), smartContract2, "addr2", []byte("id2"))
 						Expect(err).To(BeNil())
 						Expect(
-							a.EvmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
+							a.evmKeeper.HasAnySmartContractDeployment(ctx, chain2.GetChainReferenceID()),
 						).To(BeTrue())
 						By("verify that the chain's smart contract id has been deployed", func() {
-							ci, err := a.EvmKeeper.GetChainInfo(ctx, chain1.GetChainReferenceID())
+							ci, err := a.evmKeeper.GetChainInfo(ctx, chain1.GetChainReferenceID())
 							Expect(err).To(BeNil())
 							Expect(ci.GetActiveSmartContractID()).To(Equal(smartContract2.GetId()))
 						})
@@ -882,7 +930,7 @@ var _ = Describe("evm", func() {
 			BeforeEach(func() {
 				validators = genValidators(25, 25000)
 				for _, val := range validators {
-					a.StakingKeeper.SetValidator(ctx, val)
+					a.stakingKeeper.SetValidator(ctx, val)
 				}
 			})
 
@@ -892,7 +940,9 @@ var _ = Describe("evm", func() {
 						private, err := crypto.GenerateKey()
 						Expect(err).To(BeNil())
 						accAddr := crypto.PubkeyToAddress(private.PublicKey)
-						err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+						valAddr, err := utilkeeper.ValAddressFromBech32(a.valsetKeeper.AddressCodec, val.GetOperator())
+						Expect(err).To(BeNil())
+						err = a.valsetKeeper.AddExternalChainInfo(ctx, valAddr, []*valsettypes.ExternalChainInfo{
 							{
 								ChainType:        "evm",
 								ChainReferenceID: newChain.ChainReferenceID,
@@ -909,12 +959,12 @@ var _ = Describe("evm", func() {
 						Expect(err).To(BeNil())
 					}
 					var err error
-					snapshot, err = a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+					snapshot, err = a.valsetKeeper.TriggerSnapshotBuild(ctx)
 					Expect(err).To(BeNil())
 				})
 
 				BeforeEach(func() {
-					err := a.EvmKeeper.AddSupportForNewChain(
+					err := a.evmKeeper.AddSupportForNewChain(
 						ctx,
 						newChain.GetChainReferenceID(),
 						newChain.GetChainID(),
@@ -924,21 +974,21 @@ var _ = Describe("evm", func() {
 					)
 					Expect(err).To(BeNil())
 
-					sc, err := a.EvmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
+					sc, err := a.evmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
 					Expect(err).To(BeNil())
-					err = a.EvmKeeper.SetAsCompassContract(ctx, sc)
+					err = a.evmKeeper.SetAsCompassContract(ctx, sc)
 					Expect(err).To(BeNil())
 
-					err = a.EvmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, smartContract, "addr", []byte("abc"))
+					err = a.evmKeeper.ActivateChainReferenceID(ctx, newChain.ChainReferenceID, smartContract, "addr", []byte("abc"))
 					Expect(err).To(BeNil())
 
 					By("it should have upload smart contract message", func() {
-						msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
+						msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
 
 						Expect(err).To(BeNil())
 						Expect(len(msgs)).To(Equal(1))
 
-						con, err := msgs[0].ConsensusMsg(a.AppCodec())
+						con, err := msgs[0].ConsensusMsg(a.codec)
 						Expect(err).To(BeNil())
 
 						evmMsg, ok := con.(*types.Message)
@@ -947,18 +997,18 @@ var _ = Describe("evm", func() {
 						_, ok = evmMsg.GetAction().(*types.Message_UploadSmartContract)
 						Expect(ok).To(BeTrue())
 
-						a.ConsensusKeeper.DeleteJob(ctx, "evm/eth-main/evm-turnstone-message", msgs[0].GetId())
+						a.consensusKeeper.DeleteJob(ctx, "evm/eth-main/evm-turnstone-message", msgs[0].GetId())
 					})
 				})
 
 				It("expects update valset message to exist", func() {
-					a.EvmKeeper.OnSnapshotBuilt(ctx, snapshot)
-					msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
+					a.evmKeeper.OnSnapshotBuilt(ctx, snapshot)
+					msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
 
 					Expect(err).To(BeNil())
 					Expect(len(msgs)).To(Equal(1))
 
-					con, err := msgs[0].ConsensusMsg(a.AppCodec())
+					con, err := msgs[0].ConsensusMsg(a.codec)
 					Expect(err).To(BeNil())
 
 					evmMsg, ok := con.(*types.Message)
@@ -970,7 +1020,7 @@ var _ = Describe("evm", func() {
 
 				When("adding another chain which is not yet active", func() {
 					BeforeEach(func() {
-						err := a.EvmKeeper.AddSupportForNewChain(
+						err := a.evmKeeper.AddSupportForNewChain(
 							ctx,
 							"new-chain",
 							123,
@@ -982,12 +1032,12 @@ var _ = Describe("evm", func() {
 					})
 
 					It("tries to deploy a smart contract to it", func() {
-						a.EvmKeeper.OnSnapshotBuilt(ctx, snapshot)
-						msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
+						a.evmKeeper.OnSnapshotBuilt(ctx, snapshot)
+						msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
 						Expect(err).To(BeNil())
 						Expect(len(msgs)).To(Equal(1))
 
-						con, err := msgs[0].ConsensusMsg(a.AppCodec())
+						con, err := msgs[0].ConsensusMsg(a.codec)
 						Expect(err).To(BeNil())
 
 						evmMsg, ok := con.(*types.Message)
@@ -1000,7 +1050,7 @@ var _ = Describe("evm", func() {
 
 				When("there is another upload valset already in", func() {
 					BeforeEach(func() {
-						err := a.EvmKeeper.AddSupportForNewChain(
+						err := a.evmKeeper.AddSupportForNewChain(
 							ctx,
 							"new-chain",
 							123,
@@ -1009,13 +1059,15 @@ var _ = Describe("evm", func() {
 							big.NewInt(55),
 						)
 						Expect(err).To(BeNil())
-						err = a.EvmKeeper.ActivateChainReferenceID(ctx, "new-chain", &types.SmartContract{Id: 123}, "addr", []byte("abc"))
+						err = a.evmKeeper.ActivateChainReferenceID(ctx, "new-chain", &types.SmartContract{Id: 123}, "addr", []byte("abc"))
 						Expect(err).To(BeNil())
 						for _, val := range validators {
 							private, err := crypto.GenerateKey()
 							Expect(err).To(BeNil())
 							accAddr := crypto.PubkeyToAddress(private.PublicKey)
-							err = a.ValsetKeeper.AddExternalChainInfo(ctx, val.GetOperator(), []*valsettypes.ExternalChainInfo{
+							valAddr, err := utilkeeper.ValAddressFromBech32(a.valsetKeeper.AddressCodec, val.GetOperator())
+							Expect(err).To(BeNil())
+							err = a.valsetKeeper.AddExternalChainInfo(ctx, valAddr, []*valsettypes.ExternalChainInfo{
 								{
 									ChainType:        "evm",
 									ChainReferenceID: "new-chain",
@@ -1027,13 +1079,13 @@ var _ = Describe("evm", func() {
 						}
 					})
 					BeforeEach(func() {
-						msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
+						msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
 						Expect(err).To(BeNil())
 						for _, msg := range msgs {
 							// we are now clearing the deploy smart contract from the queue as we don't need it
-							a.ConsensusKeeper.DeleteJob(ctx, "evm/new-chain/evm-turnstone-message", msg.GetId())
+							a.consensusKeeper.DeleteJob(ctx, "evm/new-chain/evm-turnstone-message", msg.GetId())
 						}
-						a.ConsensusKeeper.PutMessageInQueue(ctx, "evm/new-chain/evm-turnstone-message", &types.Message{
+						a.consensusKeeper.PutMessageInQueue(ctx, "evm/new-chain/evm-turnstone-message", &types.Message{
 							TurnstoneID:      "abc",
 							ChainReferenceID: "new-chain",
 							Action: &types.Message_UpdateValset{
@@ -1046,12 +1098,12 @@ var _ = Describe("evm", func() {
 						}, nil)
 					})
 					It("deletes the old smart deployment", func() {
-						a.EvmKeeper.OnSnapshotBuilt(ctx, snapshot)
-						msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
+						a.evmKeeper.OnSnapshotBuilt(ctx, snapshot)
+						msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/new-chain/evm-turnstone-message", 5)
 						Expect(err).To(BeNil())
 						Expect(len(msgs)).To(Equal(1))
 
-						con, err := msgs[0].ConsensusMsg(a.AppCodec())
+						con, err := msgs[0].ConsensusMsg(a.codec)
 						Expect(err).To(BeNil())
 
 						evmMsg, ok := con.(*types.Message)
@@ -1070,15 +1122,15 @@ var _ = Describe("evm", func() {
 			BeforeEach(func() {
 				validators = genValidators(25, 25000)[:5]
 				for _, val := range validators {
-					a.StakingKeeper.SetValidator(ctx, val)
+					a.stakingKeeper.SetValidator(ctx, val)
 				}
-				_, err := a.ValsetKeeper.TriggerSnapshotBuild(ctx)
+				_, err := a.valsetKeeper.TriggerSnapshotBuild(ctx)
 				Expect(err).To(BeNil())
 			})
 
 			Context("evm chain and smart contract both exist", func() {
 				BeforeEach(func() {
-					err := a.EvmKeeper.AddSupportForNewChain(
+					err := a.evmKeeper.AddSupportForNewChain(
 						ctx,
 						newChain.GetChainReferenceID(),
 						newChain.GetChainID(),
@@ -1087,14 +1139,14 @@ var _ = Describe("evm", func() {
 						big.NewInt(55),
 					)
 					Expect(err).To(BeNil())
-					sc, err := a.EvmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
+					sc, err := a.evmKeeper.SaveNewSmartContract(ctx, smartContract.GetAbiJSON(), smartContract.GetBytecode())
 					Expect(err).To(BeNil())
-					err = a.EvmKeeper.SetAsCompassContract(ctx, sc)
+					err = a.evmKeeper.SetAsCompassContract(ctx, sc)
 					Expect(err).To(BeNil())
 				})
 
 				It("doesn't put any message into a queue", func() {
-					msgs, err := a.ConsensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
+					msgs, err := a.consensusKeeper.GetMessagesFromQueue(ctx, "evm/eth-main/evm-turnstone-message", 5)
 					Expect(err).To(BeNil())
 					Expect(msgs).To(BeZero())
 				})
@@ -1104,7 +1156,8 @@ var _ = Describe("evm", func() {
 })
 
 var _ = Describe("change min on chain balance", func() {
-	var a app.TestApp
+	var a *fixture
+	t := GinkgoT()
 	var ctx sdk.Context
 	newChain := &types.AddChainProposal{
 		ChainReferenceID:  "eth-main",
@@ -1115,20 +1168,18 @@ var _ = Describe("change min on chain balance", func() {
 	}
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
+		a = initFixture(t)
+		ctx = a.ctx.WithHeaderInfo(header.Info{Height: 5})
 	})
 
 	When("chain info exists", func() {
 		BeforeEach(func() {
-			err := a.EvmKeeper.AddSupportForNewChain(ctx, newChain.GetChainReferenceID(), newChain.GetChainID(), 1, "a", big.NewInt(55))
+			err := a.evmKeeper.AddSupportForNewChain(ctx, newChain.GetChainReferenceID(), newChain.GetChainID(), 1, "a", big.NewInt(55))
 			Expect(err).To(BeNil())
 		})
 
 		BeforeEach(func() {
-			ci, err := a.EvmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
+			ci, err := a.evmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
 			Expect(err).To(BeNil())
 			balance, err := ci.GetMinOnChainBalanceBigInt()
 			Expect(err).To(BeNil())
@@ -1136,10 +1187,10 @@ var _ = Describe("change min on chain balance", func() {
 		})
 
 		It("changes the on chain balance", func() {
-			err := a.EvmKeeper.ChangeMinOnChainBalance(ctx, newChain.GetChainReferenceID(), big.NewInt(888))
+			err := a.evmKeeper.ChangeMinOnChainBalance(ctx, newChain.GetChainReferenceID(), big.NewInt(888))
 			Expect(err).To(BeNil())
 
-			ci, err := a.EvmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
+			ci, err := a.evmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
 			Expect(err).To(BeNil())
 			balance, err := ci.GetMinOnChainBalanceBigInt()
 			Expect(err).To(BeNil())
@@ -1149,14 +1200,15 @@ var _ = Describe("change min on chain balance", func() {
 
 	When("chain info does not exists", func() {
 		It("returns an error", func() {
-			err := a.EvmKeeper.ChangeMinOnChainBalance(ctx, newChain.GetChainReferenceID(), big.NewInt(888))
+			err := a.evmKeeper.ChangeMinOnChainBalance(ctx, newChain.GetChainReferenceID(), big.NewInt(888))
 			Expect(err).To(MatchError(keeper.ErrChainNotFound))
 		})
 	})
 })
 
 var _ = Describe("change relay weights", func() {
-	var a app.TestApp
+	var a *fixture
+	t := GinkgoT()
 	var ctx sdk.Context
 	newChain := &types.AddChainProposal{
 		ChainReferenceID:  "eth-main",
@@ -1167,20 +1219,18 @@ var _ = Describe("change relay weights", func() {
 	}
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
+		a = initFixture(t)
+		ctx = a.ctx.WithHeaderInfo(header.Info{Height: 5})
 	})
 
 	When("chain info exists", func() {
 		BeforeEach(func() {
-			err := a.EvmKeeper.AddSupportForNewChain(ctx, newChain.GetChainReferenceID(), newChain.GetChainID(), 1, "a", big.NewInt(55))
+			err := a.evmKeeper.AddSupportForNewChain(ctx, newChain.GetChainReferenceID(), newChain.GetChainID(), 1, "a", big.NewInt(55))
 			Expect(err).To(BeNil())
 		})
 
 		BeforeEach(func() {
-			ci, err := a.EvmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
+			ci, err := a.evmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
 			Expect(err).To(BeNil())
 			weights := ci.GetRelayWeights()
 			Expect(weights).To(Equal(&types.RelayWeights{
@@ -1198,10 +1248,10 @@ var _ = Describe("change relay weights", func() {
 				SuccessRate:   "0.56",
 				ExecutionTime: "0.78",
 			}
-			err := a.EvmKeeper.SetRelayWeights(ctx, newChain.GetChainReferenceID(), newWeights)
+			err := a.evmKeeper.SetRelayWeights(ctx, newChain.GetChainReferenceID(), newWeights)
 			Expect(err).To(BeNil())
 
-			ci, err := a.EvmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
+			ci, err := a.evmKeeper.GetChainInfo(ctx, newChain.GetChainReferenceID())
 			Expect(err).To(BeNil())
 			weights := ci.GetRelayWeights()
 			Expect(weights).To(Equal(newWeights))
@@ -1210,7 +1260,7 @@ var _ = Describe("change relay weights", func() {
 
 	When("chain info does not exists", func() {
 		It("returns an error", func() {
-			err := a.EvmKeeper.SetRelayWeights(ctx, newChain.GetChainReferenceID(), &types.RelayWeights{
+			err := a.evmKeeper.SetRelayWeights(ctx, newChain.GetChainReferenceID(), &types.RelayWeights{
 				Fee:           "0.12",
 				Uptime:        "0.34",
 				SuccessRate:   "0.56",

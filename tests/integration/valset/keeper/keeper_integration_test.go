@@ -4,12 +4,11 @@ import (
 	"testing"
 	"time"
 
-	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	"github.com/VolumeFi/whoops"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/x/slashing/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/palomachain/paloma/app"
 	"github.com/palomachain/paloma/testutil"
 	"github.com/palomachain/paloma/x/valset/keeper"
 )
@@ -19,22 +18,23 @@ func TestGenesisGinkgo(t *testing.T) {
 	RunSpecs(t, "Valset")
 }
 
-var _ = Describe("jaling validators", func() {
-	var a app.TestApp
+var _ = Describe("jailing validators", func() {
 	var ctx sdk.Context
-
+	var a *fixture
+	t := GinkgoT()
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(5)
 	})
 
 	Context("with a non existing validator", func() {
 		It("returns an error", func() {
 			validators := testutil.GenValidators(1, 100)
-			err := a.ValsetKeeper.Jail(ctx, validators[0].GetOperator(), "i am bored")
-			Expect(err).To(MatchError(keeper.ErrValidatorWithAddrNotFound))
+			val, err := a.valsetKeeper.AddressCodec.StringToBytes(validators[0].GetOperator())
+			Expect(err).To(BeNil())
+			err1 := a.valsetKeeper.Jail(ctx, val, "i am bored")
+			err1 = whoops.Errorf(err1.Error()).Format()
+			Expect(err1).To(MatchError(keeper.ErrValidatorWithAddrNotFound))
 		})
 	})
 
@@ -43,13 +43,15 @@ var _ = Describe("jaling validators", func() {
 
 		BeforeEach(func() {
 			By("query existing validator")
-			vals := a.StakingKeeper.GetAllValidators(ctx)
+			vals, err := a.stakingkeeper.GetAllValidators(ctx)
+			Expect(err).To(BeNil())
 			Expect(len(vals)).To(Equal(1))
-			val = vals[0].GetOperator()
+			val, err = a.valsetKeeper.AddressCodec.StringToBytes(vals[0].GetOperator())
+			Expect(err).To(BeNil())
 		})
 
 		It("returns an error that it cannot jail the validator", func() {
-			err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+			err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 			Expect(err).To(MatchError(keeper.ErrCannotJailValidator))
 		})
 	})
@@ -61,42 +63,52 @@ var _ = Describe("jaling validators", func() {
 			By("add a whole lot of validators")
 			validators := testutil.GenValidators(10, 100)
 			for _, v := range validators {
-				a.StakingKeeper.SetValidator(ctx, v)
-				a.StakingKeeper.SetValidatorByConsAddr(ctx, v)
+				err := a.stakingkeeper.SetValidator(ctx, v)
+				Expect(err).To(BeNil())
+				err = a.stakingkeeper.SetValidatorByConsAddr(ctx, v)
+				Expect(err).To(BeNil())
 				addr, _ := v.GetConsAddr()
 				si := types.NewValidatorSigningInfo(addr, 0, 0, time.Time{}, false, 0)
-				a.SlashingKeeper.SetValidatorSigningInfo(ctx, addr, si)
+				err = a.SlashingKeeper.SetValidatorSigningInfo(ctx, addr, si)
+				Expect(err).To(BeNil())
 			}
-			val = validators[0].GetOperator()
+
+			var err error
+			val, err = a.valsetKeeper.AddressCodec.StringToBytes(validators[0].GetOperator())
+			Expect(err).To(BeNil())
 		})
 
-		It("jailes the given validator", func() {
-			err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+		It("jails the given validator", func() {
+			err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 			Expect(err).To(BeNil())
-			isJailed := a.ValsetKeeper.IsJailed(ctx, val)
+			isJailed, err := a.valsetKeeper.IsJailed(ctx, val)
+			Expect(err).To(BeNil())
 			Expect(isJailed).To(BeTrue())
 		})
 		When("jailing panics", func() {
 			BeforeEach(func() {
 				validators := testutil.GenValidators(1, 100)
 				for _, v := range validators {
-					a.StakingKeeper.SetValidator(ctx, v)
+					err := a.stakingkeeper.SetValidator(ctx, v)
+					Expect(err).To(BeNil())
 				}
-				val = validators[0].GetOperator()
+				var err error
+				val, err = a.valsetKeeper.AddressCodec.StringToBytes(validators[0].GetOperator())
+				Expect(err).To(BeNil())
 			})
 			It("returns the error if it's of type error or string", func() {
-				err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+				err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 				Expect(err).NotTo(BeNil())
 			})
 		})
 
 		Context("jailing already jailed validator", func() {
 			BeforeEach(func() {
-				err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+				err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 				Expect(err).To(BeNil())
 			})
 			It("returns an error", func() {
-				err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+				err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 				Expect(err).To(MatchError(keeper.ErrValidatorAlreadyJailed))
 			})
 		})
@@ -105,12 +117,15 @@ var _ = Describe("jaling validators", func() {
 			BeforeEach(func() {
 				By("change validator stake")
 				validators := testutil.GenValidators(1, 100)
-				a.StakingKeeper.SetValidator(ctx, validators[0])
-				a.StakingKeeper.SetValidatorByConsAddr(ctx, validators[0])
-				val = validators[0].GetOperator()
+				err := a.stakingkeeper.SetValidator(ctx, validators[0])
+				Expect(err).To(BeNil())
+				err = a.stakingkeeper.SetValidatorByConsAddr(ctx, validators[0])
+				Expect(err).To(BeNil())
+				val, err = a.valsetKeeper.AddressCodec.StringToBytes(validators[0].GetOperator())
+				Expect(err).To(BeNil())
 			})
 			It("returns an error", func() {
-				err := a.ValsetKeeper.Jail(ctx, val, "i am bored")
+				err := a.valsetKeeper.Jail(ctx, val, "i am bored")
 				Expect(err).To(MatchError(keeper.ErrCannotJailValidator))
 			})
 		})

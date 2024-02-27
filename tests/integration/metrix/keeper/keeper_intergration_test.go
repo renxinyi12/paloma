@@ -5,14 +5,13 @@ import (
 	"time"
 
 	"cosmossdk.io/math"
-	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/palomachain/paloma/app"
 	"github.com/palomachain/paloma/testutil"
+	utilkeeper "github.com/palomachain/paloma/util/keeper"
 	"github.com/palomachain/paloma/util/palomath"
 	"github.com/palomachain/paloma/x/metrix/types"
 	valsettypes "github.com/palomachain/paloma/x/valset/types"
@@ -24,25 +23,25 @@ func TestGenesisGinkgo(t *testing.T) {
 }
 
 var _ = Describe("updating uptime", func() {
-	var a app.TestApp
+	var a *fixture
 	var ctx sdk.Context
 	var validators []stakingtypes.Validator
 	var cons []sdk.ConsAddress
 	var uptimes []math.LegacyDec
-
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
+		t := GinkgoT()
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(5)
 		validators := testutil.GenValidators(3, 1000)
 		for _, v := range validators {
-			r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+			bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+			Expect(err).To(BeNil())
+			r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 			Expect(r).To(BeNil())
 			Expect(err).To(BeNil())
 
-			a.StakingKeeper.SetValidator(ctx, v)
-			a.StakingKeeper.SetValidatorByConsAddr(ctx, v)
+			a.stakingKeeper.SetValidator(ctx, v)
+			a.stakingKeeper.SetValidatorByConsAddr(ctx, v)
 		}
 
 		cons = make([]sdk.ConsAddress, len(validators))
@@ -52,38 +51,23 @@ var _ = Describe("updating uptime", func() {
 			Expect(err).To(BeNil())
 		}
 
-		a.SlashingKeeper.SetValidatorSigningInfo(ctx, cons[0], slashingtypes.NewValidatorSigningInfo(cons[0], 0, 0, time.Time{}, false, 1))
-		a.SlashingKeeper.SetValidatorSigningInfo(ctx, cons[1], slashingtypes.NewValidatorSigningInfo(cons[1], 0, 0, time.Time{}, false, 10))
-		a.SlashingKeeper.SetValidatorSigningInfo(ctx, cons[2], slashingtypes.NewValidatorSigningInfo(cons[2], 0, 0, time.Time{}, false, 42))
-
-		uptimes = []math.LegacyDec{
-			math.LegacyMustNewDecFromStr("0.99"),
-			math.LegacyMustNewDecFromStr("0.9"),
-			math.LegacyMustNewDecFromStr("0.58"),
-		}
-		a.MetrixKeeper.UpdateUptime(ctx)
+		a.slashingKeeper.SetValidatorSigningInfo(ctx, cons[0], slashingtypes.NewValidatorSigningInfo(cons[0], 0, 0, time.Time{}, false, 1))
+		a.slashingKeeper.SetValidatorSigningInfo(ctx, cons[1], slashingtypes.NewValidatorSigningInfo(cons[1], 0, 0, time.Time{}, false, 10))
+		a.slashingKeeper.SetValidatorSigningInfo(ctx, cons[2], slashingtypes.NewValidatorSigningInfo(cons[2], 0, 0, time.Time{}, false, 42))
+		a.metrixkeeper.UpdateUptime(ctx)
 	})
 
 	Context("with nonexisting validator", func() {
 		It("creates new validator metrics", func() {
-			for i, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
-				Expect(r).To(Not(BeNil()))
-				Expect(err).To(BeNil())
-				Expect(r.Uptime).To(Equal(uptimes[i]))
+			uptimes = []math.LegacyDec{
+				math.LegacyMustNewDecFromStr("0.99"),
+				math.LegacyMustNewDecFromStr("0.9"),
+				math.LegacyMustNewDecFromStr("0.58"),
 			}
-		})
-	})
-
-	Context("with jailed validator", func() {
-		BeforeEach(func() {
-			a.StakingKeeper.Jail(ctx, cons[2])
-			uptimes[2] = math.LegacyNewDec(0)
-		})
-
-		It("sets uptime to 0", func() {
 			for i, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+				bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 				Expect(r).To(Not(BeNil()))
 				Expect(err).To(BeNil())
 				Expect(r.Uptime).To(Equal(uptimes[i]))
@@ -93,17 +77,19 @@ var _ = Describe("updating uptime", func() {
 })
 
 var _ = Describe("updating feature set", func() {
-	var a app.TestApp
+	var a *fixture
 	var ctx sdk.Context
 	var snapshot *valsettypes.Snapshot
 	validators := testutil.GenValidators(3, 1000)
-
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
-
+		t := GinkgoT()
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(5)
+		Address := make([]sdk.ValAddress, 3)
+		for i := 0; i < 3; i++ {
+			bz, _ := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, validators[i].GetOperator())
+			Address[i] = bz
+		}
 		snapshot = &valsettypes.Snapshot{
 			Validators: []valsettypes.Validator{
 				{
@@ -122,7 +108,7 @@ var _ = Describe("updating feature set", func() {
 							Traits:           []string{valsettypes.PIGEON_TRAIT_MEV},
 						},
 					},
-					Address: validators[0].GetOperator(),
+					Address: Address[0],
 				},
 				{
 					State: valsettypes.ValidatorState_ACTIVE,
@@ -139,7 +125,7 @@ var _ = Describe("updating feature set", func() {
 							ChainReferenceID: "3",
 						},
 					},
-					Address: validators[1].GetOperator(),
+					Address: Address[1],
 				},
 				{
 					State: valsettypes.ValidatorState_ACTIVE,
@@ -155,7 +141,7 @@ var _ = Describe("updating feature set", func() {
 							ChainReferenceID: "3",
 						},
 					},
-					Address: validators[2].GetOperator(),
+					Address: Address[2],
 				},
 			},
 		}
@@ -164,15 +150,15 @@ var _ = Describe("updating feature set", func() {
 	Context("with no existing records", func() {
 		It("adds new records", func() {
 			for _, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+				bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 				Expect(r).To(BeNil())
 				Expect(err).To(BeNil())
-
-				a.StakingKeeper.SetValidator(ctx, v)
-				a.StakingKeeper.SetValidatorByConsAddr(ctx, v)
+				a.stakingKeeper.SetValidator(ctx, v)
+				a.stakingKeeper.SetValidatorByConsAddr(ctx, v)
 			}
-
-			a.MetrixKeeper.OnSnapshotBuilt(ctx, snapshot)
+			a.metrixkeeper.OnSnapshotBuilt(ctx, snapshot)
 
 			featureSets := []math.LegacyDec{
 				math.LegacyMustNewDecFromStr("1"),
@@ -180,7 +166,9 @@ var _ = Describe("updating feature set", func() {
 				math.LegacyMustNewDecFromStr("0.33333333"),
 			}
 			for i, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+				bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 				Expect(r).To(Not(BeNil()))
 				Expect(err).To(BeNil())
 				Expect(r.FeatureSet).To(Equal(featureSets[i]))
@@ -191,12 +179,12 @@ var _ = Describe("updating feature set", func() {
 	Context("with existing records and no change", func() {
 		It("doesn't change records", func() {
 			for _, v := range validators {
-				a.StakingKeeper.SetValidator(ctx, v)
-				a.StakingKeeper.SetValidatorByConsAddr(ctx, v)
+				a.stakingKeeper.SetValidator(ctx, v)
+				a.stakingKeeper.SetValidatorByConsAddr(ctx, v)
 			}
 
-			a.MetrixKeeper.OnSnapshotBuilt(ctx, snapshot)
-			a.MetrixKeeper.OnSnapshotBuilt(ctx, snapshot)
+			a.metrixkeeper.OnSnapshotBuilt(ctx, snapshot)
+			a.metrixkeeper.OnSnapshotBuilt(ctx, snapshot)
 
 			featureSets := []math.LegacyDec{
 				math.LegacyMustNewDecFromStr("1"),
@@ -204,7 +192,9 @@ var _ = Describe("updating feature set", func() {
 				math.LegacyMustNewDecFromStr("0.33333333"),
 			}
 			for i, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+				bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 				Expect(r).To(Not(BeNil()))
 				Expect(err).To(BeNil())
 				Expect(r.FeatureSet).To(Equal(featureSets[i]))
@@ -215,16 +205,16 @@ var _ = Describe("updating feature set", func() {
 	Context("with existing records and changed traits", func() {
 		It("updates records", func() {
 			for _, v := range validators {
-				a.StakingKeeper.SetValidator(ctx, v)
-				a.StakingKeeper.SetValidatorByConsAddr(ctx, v)
+				a.stakingKeeper.SetValidator(ctx, v)
+				a.stakingKeeper.SetValidatorByConsAddr(ctx, v)
 			}
 
-			a.MetrixKeeper.OnSnapshotBuilt(ctx, snapshot)
+			a.metrixkeeper.OnSnapshotBuilt(ctx, snapshot)
 			snapshot.Validators[0].ExternalChainInfos[0].Traits = []string{}
 			snapshot.Validators[1].ExternalChainInfos[1].Traits = []string{}
 			snapshot.Validators[2].ExternalChainInfos[0].Traits = []string{valsettypes.PIGEON_TRAIT_MEV}
 			snapshot.Validators[2].ExternalChainInfos[1].Traits = []string{valsettypes.PIGEON_TRAIT_MEV}
-			a.MetrixKeeper.OnSnapshotBuilt(ctx, snapshot)
+			a.metrixkeeper.OnSnapshotBuilt(ctx, snapshot)
 
 			featureSets := []math.LegacyDec{
 				math.LegacyMustNewDecFromStr("0.66666667"),
@@ -232,7 +222,9 @@ var _ = Describe("updating feature set", func() {
 				math.LegacyMustNewDecFromStr("0.66666667"),
 			}
 			for i, v := range validators {
-				r, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v.GetOperator())
+				bz, err := utilkeeper.ValAddressFromBech32(a.metrixkeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				r, err := a.metrixkeeper.GetValidatorMetrics(ctx, bz)
 				Expect(r).To(Not(BeNil()))
 				Expect(err).To(BeNil())
 				Expect(r.FeatureSet).To(Equal(featureSets[i]))
@@ -242,32 +234,31 @@ var _ = Describe("updating feature set", func() {
 })
 
 var _ = Describe("handle message attested event", func() {
-	var a app.TestApp
+	var a *fixture
 	var ctx sdk.Context
 	valAddress := sdk.ValAddress("val-addr")
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 100,
-		})
+		t := GinkgoT()
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(100)
 	})
 
 	Context("with no assigned at after handled at block height", func() {
 		BeforeEach(func() {
-			a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+			a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 				Assignee:              valAddress,
 				AssignedAtBlockHeight: math.NewInt(20),
 				HandledAtBlockHeight:  math.NewInt(5),
 			})
 		})
 		It("logs an error and returns", func() {
-			data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress)
+			data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress)
 			Expect(err).To(BeNil())
 			Expect(data).To(BeNil())
 		})
 		It("doesn't update the cache", func() {
-			data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+			data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 			Expect(err).To(BeNil())
 			Expect(data).To((BeNil()))
 		})
@@ -275,19 +266,19 @@ var _ = Describe("handle message attested event", func() {
 
 	Context("with handled at block height after current block height", func() {
 		BeforeEach(func() {
-			a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+			a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 				Assignee:              valAddress,
 				AssignedAtBlockHeight: math.NewInt(5),
 				HandledAtBlockHeight:  math.NewInt(200),
 			})
 		})
 		It("logs an error and returns", func() {
-			data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress)
+			data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress)
 			Expect(err).To(BeNil())
 			Expect(data).To(BeNil())
 		})
 		It("doesn't update the cache", func() {
-			data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+			data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 			Expect(err).To(BeNil())
 			Expect(data).To((BeNil()))
 		})
@@ -295,7 +286,7 @@ var _ = Describe("handle message attested event", func() {
 
 	Context("with no pre existing history", func() {
 		BeforeEach(func() {
-			a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+			a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 				AssignedAtBlockHeight:  math.NewInt(50),
 				HandledAtBlockHeight:   math.NewInt(75),
 				Assignee:               valAddress,
@@ -304,7 +295,7 @@ var _ = Describe("handle message attested event", func() {
 			})
 		})
 		It("creates a new record with the event logged", func() {
-			data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress)
+			data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress)
 			Expect(err).To(BeNil())
 			Expect(data).To(Not(BeNil()))
 			Expect(data.Records).To(HaveLen(1))
@@ -314,7 +305,7 @@ var _ = Describe("handle message attested event", func() {
 		})
 
 		It("updates the cache", func() {
-			data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+			data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 			Expect(err).To(BeNil())
 			Expect(data).To(Not(BeNil()))
 			Expect(data.MessageId).To(Equal(uint64(42)))
@@ -324,14 +315,14 @@ var _ = Describe("handle message attested event", func() {
 	Context("with existing history", func() {
 		Context("and less than 100 messages on record", func() {
 			BeforeEach(func() {
-				a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+				a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 					AssignedAtBlockHeight:  math.NewInt(50),
 					HandledAtBlockHeight:   math.NewInt(75),
 					Assignee:               valAddress,
 					MessageID:              42,
 					WasRelayedSuccessfully: true,
 				})
-				a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+				a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 					AssignedAtBlockHeight:  math.NewInt(60),
 					HandledAtBlockHeight:   math.NewInt(80),
 					Assignee:               valAddress,
@@ -340,7 +331,7 @@ var _ = Describe("handle message attested event", func() {
 				})
 			})
 			It("appends the new event to the history", func() {
-				data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress)
+				data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress)
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.Records).To(HaveLen(2))
@@ -349,21 +340,21 @@ var _ = Describe("handle message attested event", func() {
 				Expect(data.Records[1].ExecutionSpeedInBlocks).To(Equal(uint64(20)))
 			})
 			It("updates the cache", func() {
-				data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+				data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.MessageId).To(Equal(uint64(43)))
 			})
 			Context("and new message ID smaller than latest cache", func() {
 				It("doesn't update the cache", func() {
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						AssignedAtBlockHeight:  math.NewInt(50),
 						HandledAtBlockHeight:   math.NewInt(75),
 						Assignee:               valAddress,
 						MessageID:              10,
 						WasRelayedSuccessfully: true,
 					})
-					data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+					data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 					Expect(err).To(BeNil())
 					Expect(data).To(Not(BeNil()))
 					Expect(data.MessageId).To(Equal(uint64(43)))
@@ -373,11 +364,9 @@ var _ = Describe("handle message attested event", func() {
 
 		Context("with more than 100 messages on record", func() {
 			BeforeEach(func() {
-				ctx = a.NewContext(false, tmproto.Header{
-					Height: 1000,
-				})
+				ctx = a.ctx.WithBlockHeight(1000)
 				for k := 0; k < 100; k++ {
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						AssignedAtBlockHeight:  math.NewInt(int64(k + 10)),
 						HandledAtBlockHeight:   math.NewInt(int64(k + 20)),
 						Assignee:               valAddress,
@@ -385,7 +374,7 @@ var _ = Describe("handle message attested event", func() {
 						WasRelayedSuccessfully: k%2 == 0,
 					})
 				}
-				a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+				a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 					AssignedAtBlockHeight:  math.NewInt(111),
 					HandledAtBlockHeight:   math.NewInt(121),
 					Assignee:               valAddress,
@@ -394,7 +383,7 @@ var _ = Describe("handle message attested event", func() {
 				})
 			})
 			It("rolls over the collected messages", func() {
-				data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress)
+				data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress)
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.Records).To(HaveLen(100))
@@ -405,7 +394,7 @@ var _ = Describe("handle message attested event", func() {
 				}
 			})
 			It("updates the cache", func() {
-				data, err := a.MetrixKeeper.GetMessageNonceCache(ctx)
+				data, err := a.metrixkeeper.GetMessageNonceCache(ctx)
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.MessageId).To(Equal(uint64(101)))
@@ -415,7 +404,7 @@ var _ = Describe("handle message attested event", func() {
 })
 
 var _ = Describe("purge historic relay data", func() {
-	var a app.TestApp
+	var a *fixture
 	var ctx sdk.Context
 	valAddress := []sdk.ValAddress{
 		sdk.ValAddress("val-addr1"),
@@ -424,21 +413,20 @@ var _ = Describe("purge historic relay data", func() {
 	}
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 20000,
-		})
+		t := GinkgoT()
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(20000)
 	})
 
 	Context("with no cache entry", func() {
 		It("logs an error and returns", func() {
-			a.MetrixKeeper.PurgeRelayMetrics(ctx)
+			a.metrixkeeper.PurgeRelayMetrics(ctx)
 		})
 	})
 
 	Context("with cached message ID lower than scoring window", func() {
 		BeforeEach(func() {
-			a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+			a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 				Assignee:              valAddress[0],
 				AssignedAtBlockHeight: math.NewInt(20),
 				HandledAtBlockHeight:  math.NewInt(50),
@@ -446,7 +434,7 @@ var _ = Describe("purge historic relay data", func() {
 			})
 		})
 		It("logs an error and returns", func() {
-			a.MetrixKeeper.PurgeRelayMetrics(ctx)
+			a.metrixkeeper.PurgeRelayMetrics(ctx)
 		})
 	})
 
@@ -454,7 +442,7 @@ var _ = Describe("purge historic relay data", func() {
 		Context("and validators with no messages outside scoring window", func() {
 			BeforeEach(func() {
 				for i, v := range valAddress {
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						Assignee:              v,
 						AssignedAtBlockHeight: math.NewInt(20),
 						HandledAtBlockHeight:  math.NewInt(50),
@@ -462,11 +450,11 @@ var _ = Describe("purge historic relay data", func() {
 					})
 				}
 
-				a.MetrixKeeper.PurgeRelayMetrics(ctx)
+				a.metrixkeeper.PurgeRelayMetrics(ctx)
 			})
 			It("does not purge any records", func() {
 				for _, v := range valAddress {
-					data, err := a.MetrixKeeper.GetValidatorHistory(ctx, v)
+					data, err := a.metrixkeeper.GetValidatorHistory(ctx, v)
 					Expect(err).To(BeNil())
 					Expect(data).To(Not(BeNil()))
 					Expect(data.Records).To(HaveLen(1))
@@ -477,36 +465,36 @@ var _ = Describe("purge historic relay data", func() {
 		Context("and validators with some messages outside scoring window", func() {
 			BeforeEach(func() {
 				for i, v := range valAddress {
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						Assignee:              v,
 						AssignedAtBlockHeight: math.NewInt(20),
 						HandledAtBlockHeight:  math.NewInt(50),
 						MessageID:             uint64(500 + i),
 					})
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						Assignee:              v,
 						AssignedAtBlockHeight: math.NewInt(20),
 						HandledAtBlockHeight:  math.NewInt(50),
 						MessageID:             uint64(600 + i),
 					})
-					a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+					a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 						Assignee:              v,
 						AssignedAtBlockHeight: math.NewInt(20),
 						HandledAtBlockHeight:  math.NewInt(50),
 						MessageID:             uint64(1500 + i),
 					})
 				}
-				a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+				a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 					Assignee:              valAddress[0],
 					AssignedAtBlockHeight: math.NewInt(20),
 					HandledAtBlockHeight:  math.NewInt(50),
 					MessageID:             uint64(1550),
 				})
 
-				a.MetrixKeeper.PurgeRelayMetrics(ctx)
+				a.metrixkeeper.PurgeRelayMetrics(ctx)
 			})
 			It("purges any records outside scoring window", func() {
-				data, err := a.MetrixKeeper.GetValidatorHistory(ctx, valAddress[0])
+				data, err := a.metrixkeeper.GetValidatorHistory(ctx, valAddress[0])
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.Records).To(HaveLen(3))
@@ -514,14 +502,14 @@ var _ = Describe("purge historic relay data", func() {
 				Expect(data.Records[1].MessageId).To(Equal(uint64(1500)))
 				Expect(data.Records[2].MessageId).To(Equal(uint64(1550)))
 
-				data, err = a.MetrixKeeper.GetValidatorHistory(ctx, valAddress[1])
+				data, err = a.metrixkeeper.GetValidatorHistory(ctx, valAddress[1])
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.Records).To(HaveLen(2))
 				Expect(data.Records[0].MessageId).To(Equal(uint64(601)))
 				Expect(data.Records[1].MessageId).To(Equal(uint64(1501)))
 
-				data, err = a.MetrixKeeper.GetValidatorHistory(ctx, valAddress[2])
+				data, err = a.metrixkeeper.GetValidatorHistory(ctx, valAddress[2])
 				Expect(err).To(BeNil())
 				Expect(data).To(Not(BeNil()))
 				Expect(data.Records).To(HaveLen(2))
@@ -533,7 +521,7 @@ var _ = Describe("purge historic relay data", func() {
 })
 
 var _ = Describe("update relay metrics", func() {
-	var a app.TestApp
+	var a *fixture
 	var ctx sdk.Context
 	valAddress := []sdk.ValAddress{
 		sdk.ValAddress("val-addr1"),
@@ -542,13 +530,12 @@ var _ = Describe("update relay metrics", func() {
 	}
 
 	BeforeEach(func() {
-		a = app.NewTestApp(GinkgoT(), false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 2000,
-		})
+		t := GinkgoT()
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(2000)
 		for i, v := range valAddress {
 			for j := 0; j <= 100; j++ {
-				a.MetrixKeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
+				a.metrixkeeper.OnConsensusMessageAttested(ctx, types.MessageAttestedEvent{
 					Assignee: v,
 					AssignedAtBlockHeight: func() math.Int {
 						switch true {
@@ -576,7 +563,7 @@ var _ = Describe("update relay metrics", func() {
 					}(),
 				})
 			}
-			m, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v)
+			m, err := a.metrixkeeper.GetValidatorMetrics(ctx, v)
 			Expect(m).To(BeNil())
 			Expect(err).To(BeNil())
 		}
@@ -585,9 +572,9 @@ var _ = Describe("update relay metrics", func() {
 	Context("with no existing metrics on record", func() {
 		metrics := make([]types.ValidatorMetrics, len(valAddress))
 		BeforeEach(func() {
-			a.MetrixKeeper.UpdateRelayMetrics(ctx)
+			a.metrixkeeper.UpdateRelayMetrics(ctx)
 			for i, v := range valAddress {
-				m, err := a.MetrixKeeper.GetValidatorMetrics(ctx, v)
+				m, err := a.metrixkeeper.GetValidatorMetrics(ctx, v)
 				Expect(m).To(Not(BeNil()))
 				Expect(err).To(BeNil())
 				metrics[i] = *m

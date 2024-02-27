@@ -1,13 +1,11 @@
-package evm_test
+package keeper_test
 
 import (
 	"testing"
 
-	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	g "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/palomachain/paloma/app"
 	keepertest "github.com/palomachain/paloma/testutil/keeper"
 	"github.com/palomachain/paloma/testutil/nullify"
 	"github.com/palomachain/paloma/x/evm"
@@ -32,23 +30,19 @@ func TestGenesis(t *testing.T) {
 
 func TestGenesisGinkgo(t *testing.T) {
 	RegisterFailHandler(g.Fail)
-
-	g.RunSpecs(t, "EVM genssis")
 }
 
 var _ = g.Describe("genesis", func() {
+	t := g.GinkgoT()
 	var genesisState types.GenesisState
 	var k *keeper.Keeper
 	var ctx sdk.Context
-	var a app.TestApp
+	var a *fixture
 
 	g.BeforeEach(func() {
-		t := g.GinkgoT()
-		a = app.NewTestApp(t, false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
-		k = &a.EvmKeeper
+		a = initFixture(t)
+		ctx = a.ctx.WithBlockHeight(5)
+		k = &a.evmKeeper
 	})
 
 	g.BeforeEach(func() {

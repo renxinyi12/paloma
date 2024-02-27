@@ -6,15 +6,15 @@ import (
 	"testing"
 	"time"
 
-	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	"cosmossdk.io/core/header"
+	upgradetypes "cosmossdk.io/x/upgrade/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/x/slashing/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
-	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/palomachain/paloma/app"
 	"github.com/palomachain/paloma/testutil"
+	utilkeeper "github.com/palomachain/paloma/util/keeper"
 	"github.com/palomachain/paloma/x/paloma/keeper"
 	valsettypes "github.com/palomachain/paloma/x/valset/types"
 )
@@ -28,33 +28,30 @@ func TestPalomaGinkgo(t *testing.T) {
 var _ = Describe("jailing validators with missing external chain infos", func() {
 	var k *keeper.Keeper
 	var ctx sdk.Context
-	var a app.TestApp
 
 	var vals []stakingtypes.Validator
-
+	var f *fixture
 	BeforeEach(func() {
 		t := GinkgoT()
-		a = app.NewTestApp(t, false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
-		k = &a.PalomaKeeper
+		f = initFixture(t)
+		ctx = f.ctx.WithBlockHeight(5)
+		k = &f.palomaKeeper
 	})
-
 	BeforeEach(func() {
 		// Generate enough validators to ensure jailing is not prevented due to high
 		// amount of stake in network.
 		vals = testutil.GenValidators(10, 100)
 
 		for _, val := range vals {
-			a.StakingKeeper.SetValidator(ctx, val)
-			a.StakingKeeper.SetValidatorByConsAddr(ctx, val)
+			err := f.stakingKeeper.SetValidator(ctx, val)
+			Expect(err).To(BeNil())
+			f.stakingKeeper.SetValidatorByConsAddr(ctx, val)
 		}
 
-		for _, val := range a.ValsetKeeper.GetUnjailedValidators(ctx) {
+		for _, val := range f.valsetKeeper.GetUnjailedValidators(ctx) {
 			addr, err := val.GetConsAddr()
 			Expect(err).To(BeNil())
-			a.SlashingKeeper.SetValidatorSigningInfo(ctx, addr, types.NewValidatorSigningInfo(addr, 0, 0, time.Time{}, false, 0))
+			f.slashingKeeper.SetValidatorSigningInfo(ctx, addr, types.NewValidatorSigningInfo(addr, 0, 0, time.Time{}, false, 0))
 		}
 	})
 
@@ -64,7 +61,9 @@ var _ = Describe("jailing validators with missing external chain infos", func() 
 			// val[1] has only one chain
 			// val[2] doesn't have anything
 			// All other vals have everything
-			err := a.ValsetKeeper.AddExternalChainInfo(ctx, vals[0].GetOperator(), []*valsettypes.ExternalChainInfo{
+			valAddress, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, vals[0].GetOperator())
+			Expect(err).To(BeNil())
+			err = f.valsetKeeper.AddExternalChainInfo(ctx, valAddress, []*valsettypes.ExternalChainInfo{
 				{
 					ChainType:        "evm",
 					ChainReferenceID: "c1",
@@ -79,7 +78,9 @@ var _ = Describe("jailing validators with missing external chain infos", func() 
 				},
 			})
 			Expect(err).To(BeNil())
-			err = a.ValsetKeeper.AddExternalChainInfo(ctx, vals[1].GetOperator(), []*valsettypes.ExternalChainInfo{
+			valAddress2, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, vals[1].GetOperator())
+			Expect(err).To(BeNil())
+			err = f.valsetKeeper.AddExternalChainInfo(ctx, valAddress2, []*valsettypes.ExternalChainInfo{
 				{
 					ChainType:        "evm",
 					ChainReferenceID: "c1",
@@ -89,7 +90,9 @@ var _ = Describe("jailing validators with missing external chain infos", func() 
 			})
 			Expect(err).To(BeNil())
 			for i, v := range vals[3:] {
-				err := a.ValsetKeeper.AddExternalChainInfo(ctx, v.GetOperator(), []*valsettypes.ExternalChainInfo{
+				valAddress, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, v.GetOperator())
+				Expect(err).To(BeNil())
+				err = f.valsetKeeper.AddExternalChainInfo(ctx, valAddress, []*valsettypes.ExternalChainInfo{
 					{
 						ChainType:        "evm",
 						ChainReferenceID: "c1",
@@ -108,42 +111,45 @@ var _ = Describe("jailing validators with missing external chain infos", func() 
 		})
 
 		BeforeEach(func() {
-			err := a.EvmKeeper.AddSupportForNewChain(ctx, "c1", 1, 123, "abc", big.NewInt(555))
+			err := f.evmKeeper.AddSupportForNewChain(ctx, "c1", 1, 123, "abc", big.NewInt(555))
 			Expect(err).To(BeNil())
-			err = a.EvmKeeper.AddSupportForNewChain(ctx, "c2", 2, 123, "abc", big.NewInt(555))
+			err = f.evmKeeper.AddSupportForNewChain(ctx, "c2", 2, 123, "abc", big.NewInt(555))
 			Expect(err).To(BeNil())
 		})
 
 		It("jails val[1] and val[2], but no val[0]", func() {
 			By("validators are not jailed")
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[0].GetOperator())).To(BeFalse())
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[1].GetOperator())).To(BeFalse())
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[2].GetOperator())).To(BeFalse())
+			valAddress1, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, vals[0].GetOperator())
+			Expect(err).To(BeNil())
+			valAddress2, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, vals[1].GetOperator())
+			Expect(err).To(BeNil())
+			valAddress3, err := utilkeeper.ValAddressFromBech32(f.palomaKeeper.AddressCodec, vals[2].GetOperator())
+			Expect(err).To(BeNil())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress1)).To(BeFalse())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress2)).To(BeFalse())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress3)).To(BeFalse())
 
 			By("jail validators with missing external chain infos")
-			err := k.JailValidatorsWithMissingExternalChainInfos(ctx)
+			err = k.JailValidatorsWithMissingExternalChainInfos(ctx)
 			Expect(err).To(BeNil())
 
 			By("check for jailed validators")
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[0].GetOperator())).To(BeFalse())
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[1].GetOperator())).To(BeTrue())
-			Expect(a.ValsetKeeper.IsJailed(ctx, vals[2].GetOperator())).To(BeTrue())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress1)).To(BeFalse())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress2)).To(BeTrue())
+			Expect(f.valsetKeeper.IsJailed(ctx, valAddress3)).To(BeTrue())
 		})
 	})
 })
 
 var _ = Describe("checking the chain version", func() {
 	var k *keeper.Keeper
+	var f *fixture
 	var ctx sdk.Context
-	var a app.TestApp
-
 	BeforeEach(func() {
 		t := GinkgoT()
-		a = app.NewTestApp(t, false)
-		ctx = a.NewContext(false, tmproto.Header{
-			Height: 5,
-		})
-		k = &a.PalomaKeeper
+		f = initFixture(t)
+		ctx = f.ctx.WithHeaderInfo(header.Info{Height: 123})
+		k = &f.palomaKeeper
 	})
 
 	Context("without any previous chain version", func() {
@@ -158,7 +164,8 @@ var _ = Describe("checking the chain version", func() {
 		DescribeTable("it checks the version",
 			func(appVersion string, panics bool) {
 				k.AppVersion = appVersion
-				a.UpgradeKeeper.ApplyUpgrade(ctx, upgradetypes.Plan{
+
+				f.upgradeKeeper.ApplyUpgrade(ctx, upgradetypes.Plan{
 					Name:   "v5.1.6",
 					Height: 123,
 				})
